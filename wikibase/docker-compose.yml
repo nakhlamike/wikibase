@@ -1,0 +1,128 @@
+##############################################################################
+# WikiBase — docker-compose development stack
+##############################################################################
+
+services:
+
+  # ---------- Infrastructure ------------------------------------------------
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: wikibase
+      POSTGRES_PASSWORD: wikibase
+      POSTGRES_DB: wikibase
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U wikibase"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  # ---------- Application ---------------------------------------------------
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      WIKIBASE_DATABASE_URL: "postgresql://wikibase:wikibase@postgres:5432/wikibase"
+      WIKIBASE_REDIS_URL: "redis://redis:6379/0"
+      WIKIBASE_STORAGE_BACKEND: "s3"
+      WIKIBASE_S3_ENDPOINT_URL: "http://minio:9000"
+      WIKIBASE_S3_BUCKET: "wikibase"
+      WIKIBASE_S3_ACCESS_KEY: "minioadmin"
+      WIKIBASE_S3_SECRET_KEY: "minioadmin"
+      WIKIBASE_S3_REGION: "us-east-1"
+      WIKIBASE_ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      WIKIBASE_API_HOST: "0.0.0.0"
+      WIKIBASE_API_PORT: "8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    # Override CMD to run the Celery worker instead of uvicorn.
+    command:
+      - "python"
+      - "-m"
+      - "celery"
+      - "-A"
+      - "wikibase.jobs.worker:app"
+      - "worker"
+      - "--loglevel=info"
+      - "--queues=default,ingest"
+      - "--concurrency=2"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      WIKIBASE_DATABASE_URL: "postgresql://wikibase:wikibase@postgres:5432/wikibase"
+      WIKIBASE_REDIS_URL: "redis://redis:6379/0"
+      WIKIBASE_STORAGE_BACKEND: "s3"
+      WIKIBASE_S3_ENDPOINT_URL: "http://minio:9000"
+      WIKIBASE_S3_BUCKET: "wikibase"
+      WIKIBASE_S3_ACCESS_KEY: "minioadmin"
+      WIKIBASE_S3_SECRET_KEY: "minioadmin"
+      WIKIBASE_S3_REGION: "us-east-1"
+      WIKIBASE_ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+
+volumes:
+  pgdata:
+  redisdata:
+  miniodata:
